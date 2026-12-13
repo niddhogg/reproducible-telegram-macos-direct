@@ -1,0 +1,923 @@
+diff --git a/submodules/Postbox/Sources/MediaBox.swift b/submodules/Postbox/Sources/MediaBox.swift
+index 409b507448..27ba13852e 100644
+--- a/submodules/Postbox/Sources/MediaBox.swift
++++ b/submodules/Postbox/Sources/MediaBox.swift
+@@ -276,7 +276,7 @@ public final class MediaBox {
+             }
+             Queue.concurrentBackgroundQueue().after(replacedKey ? 0.0 : MediaBox.migrationDelay, { [weak self] in
+                 self?.migrateExistingFilesToEncryption(completion: { result in
+-                    postboxLog("MediaBoxEncryption: migration of \(basePath): encrypted \(result.encrypted), already \(result.alreadyEncrypted), deferred \(result.deferred), failed \(result.failed), stale partials removed \(result.removedStalePartials), unreadable removed \(result.removedUnreadable)")
++                    postboxLog("MediaBoxEncryption: migration of \(basePath): encrypted \(result.encrypted), already \(result.alreadyEncrypted), deferred \(result.deferred), failed \(result.failed), stale partials removed \(result.removedStalePartials), unreadable removed \(result.removedUnreadable), unchanged since the last scan \(result.unchanged), watermark \(result.watermarkLag.map { "\($0) s behind the scan start" } ?? "not written")")
+                 })
+             })
+         }
+@@ -327,21 +327,21 @@ public final class MediaBox {
+         self.timeBasedCleanup.setMaxStoreTimes(general: general, shortLived: shortLived, gigabytesLimit: gigabytesLimit)
+     }
+     
+-    static func removeEncryptionScratchFilesIfConfiguredBefore(basePath: String, olderThan minTimestamp: Int, listDirectory: (String) -> [String]? = { try? FileManager.default.contentsOfDirectory(atPath: $0) }) -> Bool {
++    @inline(__always) private static func removeEncryptionScratchFilesIfConfiguredBefore(basePath: String, olderThan minTimestamp: Int) -> Bool {
+         var value = stat()
+         if lstat(basePath + "/" + MediaBoxEncryption.configuredMarkerName, &value) != 0 {
+             return false
+         }
+-        MediaBox.removeEncryptionScratchFiles(directories: [basePath, basePath + "/cache", basePath + "/short-cache"], olderThan: minTimestamp, listDirectory: listDirectory)
++        MediaBox.removeEncryptionScratchFiles(directories: [basePath, basePath + "/cache", basePath + "/short-cache"], olderThan: minTimestamp)
+         return true
+     }
+     
+-    static func removeEncryptionScratchFiles(directories: [String], olderThan minTimestamp: Int, listDirectory: (String) -> [String]? = { try? FileManager.default.contentsOfDirectory(atPath: $0) }) {
++    @inline(__always) private static func removeEncryptionScratchFiles(directories: [String], olderThan minTimestamp: Int) {
+         for directory in directories {
+-            guard let names = listDirectory(directory) else {
+-                continue
+-            }
+-            for name in names where MediaBoxEncryption.isScratchFileName(name) {
++            MediaBox.enumerateDirectory(directory) { name in
++                if !MediaBoxEncryption.isScratchFileName(name) {
++                    return
++                }
+                 let path = directory + "/" + name
+                 var value = stat()
+                 if lstat(path, &value) == 0, (value.st_mode & S_IFMT) == S_IFREG, value.st_mtimespec.tv_sec < minTimestamp {
+@@ -619,7 +619,7 @@ public final class MediaBox {
+         }
+     }
+ 
+-    private static func enumerateDirectory(_ path: String, _ f: (String) -> Void) {
++    static func enumerateDirectory(_ path: String, _ f: (String) -> Void) {
+         guard let directory = opendir(path) else { return }
+         defer { closedir(directory) }
+         while let entry = readdir(directory) {
+@@ -2504,17 +2504,17 @@ public final class MediaBox {
+         Queue.concurrentBackgroundQueue().async { [weak self] in
+             var candidateIds: [String] = []
+             var seenIds = Set<String>()
+-            for name in (try? FileManager.default.contentsOfDirectory(atPath: basePath)) ?? [] {
++            MediaBox.enumerateDirectory(basePath) { name in
+                 let id: String
+                 if name.hasSuffix("_partial.meta") {
+                     id = String(name.dropLast("_partial.meta".count))
+                 } else if name.hasSuffix("_partial") {
+                     id = String(name.dropLast("_partial".count))
+                 } else {
+-                    continue
++                    return
+                 }
+                 if id.isEmpty || seenIds.contains(id) {
+-                    continue
++                    return
+                 }
+                 let partialPath = basePath + "/" + id + "_partial"
+                 if staleEmptyPartialFileState(partialPath: partialPath, metaPath: partialPath + ".meta", olderThan: minTimestamp) != nil {
+diff --git a/submodules/Postbox/Sources/MediaBoxContent.swift b/submodules/Postbox/Sources/MediaBoxContent.swift
+index cf2632de4e..eec087bd4d 100644
+--- a/submodules/Postbox/Sources/MediaBoxContent.swift
++++ b/submodules/Postbox/Sources/MediaBoxContent.swift
+@@ -211,21 +211,101 @@ public enum MediaBoxContent {
+         return encrypted
+     }
+ 
++    private static func unreadableWatermark(path: String, cipher: MediaBoxFileCipher, now: Int) -> Int? {
++        guard let data = FileManager.default.contents(atPath: path), let value = cipher.unreadableMarkerValue(data), value <= now else {
++            return nil
++        }
++        return value
++    }
++
+     @discardableResult
+     public static func removeUnreadableFiles(inDirectory directory: String) -> Int {
+         let encryption = MediaBoxContent.encryption(forPath: directory + "/")
+-        guard encryption.isConfigured, let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else {
++        guard encryption.isConfigured, let cipher = encryption.cipher() else {
+             return 0
+         }
++        let environment = mediaBoxEncryptionMigrationEnvironment
++        let start = environment.clock()
++        let wallNow = Int(start.wall / 1_000_000_000)
++        let markerPath = directory + "/" + MediaBoxEncryption.unreadableScanMarkerName
++        guard let dir = opendir(directory) else {
++            return 0
++        }
++        defer {
++            closedir(dir)
++        }
++        let usesWatermark = environment.isLocalVolume(directory) && environment.renameUpdatesChangeTime(directory)
++        var watermark: Int? = nil
++        if usesWatermark {
++            if !environment.ignoresUnreadableScanWatermark() {
++                watermark = MediaBoxContent.unreadableWatermark(path: markerPath, cipher: cipher, now: wallNow)
++            }
++        } else {
++            unlink(markerPath)
++        }
++        let fd = dirfd(dir)
++        var lowest = wallNow - environment.watermarkSlack
++        var finished = true
+         var removed = 0
+-        for name in names where !name.hasPrefix(".") {
+-            let path = directory + "/" + name
+-            var value = stat()
+-            guard lstat(path, &value) == 0, (value.st_mode & S_IFMT) == S_IFREG, let format = encryption.format(path: path), case .unverifiable = format else {
++        while true {
++            errno = 0
++            guard let entry = environment.readDirectoryEntry(dir) else {
++                break
++            }
++            let name = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
++                return pointer.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
++            }
++            if name.hasPrefix(".") {
+                 continue
+             }
+-            if unlink(path) == 0 {
++            var info = stat()
++            if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
++                if errno != ENOENT {
++                    finished = false
++                }
++                continue
++            }
++            if (info.st_mode & S_IFMT) != S_IFREG {
++                continue
++            }
++            let changed = Int(info.st_ctimespec.tv_sec)
++            if let watermark, changed < watermark {
++                continue
++            }
++            let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
++            if file < 0 {
++                if errno != ENOENT {
++                    lowest = min(lowest, changed)
++                }
++                continue
++            }
++            let format = encryption.format(fd: file)
++            if case .plain = format {
++                if Int(info.st_size) >= MediaBoxFileCipher.magic.count {
++                    var header = [UInt8](repeating: 0, count: MediaBoxFileCipher.magic.count)
++                    if header.withUnsafeMutableBytes({ environment.readSignature(file, $0.baseAddress!, $0.count) }) < header.count {
++                        lowest = min(lowest, changed)
++                    }
++                }
++            }
++            close(file)
++            guard case .unverifiable = format else {
++                continue
++            }
++            if unlinkat(fd, name, 0) == 0 {
+                 removed += 1
++            } else if errno != ENOENT {
++                lowest = min(lowest, changed)
++            }
++        }
++        if errno != 0 {
++            finished = false
++        }
++        let end = environment.clock()
++        let drift = (end.wall - start.wall) - (end.monotonic - start.monotonic)
++        if usesWatermark && finished && abs(drift) <= environment.maxClockDrift {
++            if encryption.cipher() === cipher {
++                let _ = MediaBox.writeMarker(cipher.unreadableMarker(value: lowest), to: markerPath)
+             }
+         }
+         return removed
+diff --git a/submodules/Postbox/Sources/MediaBoxEncryptionMigration.swift b/submodules/Postbox/Sources/MediaBoxEncryptionMigration.swift
+index b45f9586be..1369307bdc 100644
+--- a/submodules/Postbox/Sources/MediaBoxEncryptionMigration.swift
++++ b/submodules/Postbox/Sources/MediaBoxEncryptionMigration.swift
+@@ -8,6 +8,8 @@ public struct MediaBoxEncryptionMigrationResult: Equatable {
+     public var failed: Int = 0
+     public var removedStalePartials: Int = 0
+     public var removedUnreadable: Int = 0
++    public var unchanged: Int = 0
++    public var watermarkLag: Int?
+ 
+     public init() {
+     }
+@@ -20,14 +22,16 @@ final class MediaBoxEncryptionMigrationGroup {
+     let inode: ino_t
+     let size: off_t
+     let modified: timespec
++    let changed: Int
+ 
+-    init(directory: String, names: [String], device: dev_t, inode: ino_t, size: off_t, modified: timespec) {
++    init(directory: String, names: [String], device: dev_t, inode: ino_t, size: off_t, modified: timespec, changed: Int) {
+         self.directory = directory
+         self.names = names
+         self.device = device
+         self.inode = inode
+         self.size = size
+         self.modified = modified
++        self.changed = changed
+     }
+ 
+     var primaryName: String {
+@@ -56,10 +60,56 @@ final class MediaBoxEncryptionMigrationGroup {
+     }
+ }
+ 
++enum MediaBoxEncryptionMigrationScan {
++    case finished
++    case incomplete
++    case stopped
++}
++
++struct MediaBoxEncryptionMigrationEnvironment {
++    func with(_ update: (inout MediaBoxEncryptionMigrationEnvironment) -> Void) -> MediaBoxEncryptionMigrationEnvironment {
++        var result = self
++        update(&result)
++        return result
++    }
++
++    var watermarkSlack: Int = 2
++    var maxClockDrift: Int64 = 1_000_000_000
++    var isLocalVolume: (String) -> Bool = { path in
++        var info = statfs()
++        return statfs(path, &info) == 0 && (info.f_flags & UInt32(MNT_LOCAL)) != 0
++    }
++    var renameUpdatesChangeTime: (String) -> Bool = { MediaBox.renameUpdatesChangeTime(directory: $0) }
++    var readDirectoryEntry: (UnsafeMutablePointer<DIR>) -> UnsafeMutablePointer<dirent>? = { readdir($0) }
++    var readSignature: (Int32, UnsafeMutableRawPointer, Int) -> Int = { mediaBoxReadFully($0, $1, $2, 0) }
++    var ignoresUnreadableScanWatermark: () -> Bool = { arc4random_uniform(16) == 0 }
++    var clock: () -> (wall: Int64, monotonic: Int64) = {
++        return (Int64(bitPattern: clock_gettime_nsec_np(CLOCK_REALTIME)), Int64(bitPattern: clock_gettime_nsec_np(CLOCK_MONOTONIC)))
++    }
++}
++
++private struct MediaBoxEncryptionMigrationInode: Hashable {
++    let device: dev_t
++    let inode: ino_t
++}
++
++private final class MediaBoxEncryptionMigrationLinkedNames {
++    var names: [String]
++    let info: stat
++
++    init(name: String, info: stat) {
++        self.names = [name]
++        self.info = info
++    }
++}
++
++var mediaBoxEncryptionMigrationEnvironment = MediaBoxEncryptionMigrationEnvironment()
++
+ extension MediaBox {
+     static let migrationStagingSuffix = ".mbcopy"
+-    static let stalePlaintextPartialAge: Int = 7 * 24 * 60 * 60
++    private static let stalePlaintextPartialAge: Int = 7 * 24 * 60 * 60
+     static let quietPlaintextPartialAge: Int = 60 * 60
++    static let encryptionProbePrefix = ".encryption-probe-"
+ 
+     private static func isMigrationCandidateName(_ name: String) -> Bool {
+         if name.hasPrefix(".") || MediaBoxEncryption.isInternalFileName(name) || name.hasSuffix(".meta") {
+@@ -71,31 +121,255 @@ extension MediaBox {
+         return true
+     }
+ 
+-    static func migrationGroups(directory: String, listDirectory: (String) -> [String]? = { try? FileManager.default.contentsOfDirectory(atPath: $0) }) -> [MediaBoxEncryptionMigrationGroup] {
+-        guard let names = listDirectory(directory) else {
+-            return []
++    static func migrationGroups(directory: String) -> [MediaBoxEncryptionMigrationGroup] {
++        var groups: [MediaBoxEncryptionMigrationGroup] = []
++        var unchanged = 0
++        let _ = MediaBox.scan(directory, watermark: nil, unchanged: &unchanged, environment: mediaBoxEncryptionMigrationEnvironment, batchSize: Int.max, migrate: { batch in
++            groups.append(contentsOf: batch)
++            return true
++        })
++        return groups
++    }
++
++    static func renameUpdatesChangeTime(directory: String) -> Bool {
++        let name = ".encryption-probe-\(getpid())-\(arc4random())"
++        let paths = [directory + "/" + name + "-a.mbtmp", directory + "/" + name + "-b.mbtmp"]
++        defer {
++            for path in paths {
++                unlink(path)
++            }
++        }
++        let fd = open(paths[0], O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
++        if fd < 0 {
++            return false
++        }
++        close(fd)
++        var created = stat()
++        if lstat(paths[0], &created) != 0 {
++            return false
++        }
++        var retried = false
++        var changed = false
++        for attempt in 0 ..< 2 {
++            let source = paths[attempt % 2]
++            let destination = paths[(attempt + 1) % 2]
++            if retried {
++                let deadline = (Int64(created.st_ctimespec.tv_sec) + 1) * 1_000_000_000 + 10_000_000
++                let now = Int64(bitPattern: clock_gettime_nsec_np(CLOCK_REALTIME))
++                if now < deadline {
++                    usleep(useconds_t(min(deadline - now, 1_100_000_000) / 1000))
++                }
++            }
++            var before = stat()
++            var after = stat()
++            if lstat(source, &before) != 0 || rename(source, destination) != 0 || lstat(destination, &after) != 0 {
++                return false
++            }
++            if after.st_ino != created.st_ino || after.st_dev != created.st_dev || before.st_ino != created.st_ino || before.st_dev != created.st_dev {
++                return false
++            }
++            if after.st_ctimespec.tv_sec > before.st_ctimespec.tv_sec || (after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec && after.st_ctimespec.tv_nsec > before.st_ctimespec.tv_nsec) {
++                changed = true
++                break
++            }
++            retried = true
++        }
++        if !changed {
++            return false
++        }
++        return true
++    }
++
++    @inline(never) static func scan(_ directory: String, watermark: Int?, unchanged: inout Int, environment: MediaBoxEncryptionMigrationEnvironment, batchSize: Int, migrate: ([MediaBoxEncryptionMigrationGroup]) -> Bool) -> MediaBoxEncryptionMigrationScan {
++        guard let dir = opendir(directory) else {
++            return errno != ENOENT ? .incomplete : .finished
++        }
++        defer {
++            closedir(dir)
+         }
+-        var groups: [String: (names: [String], info: stat)] = [:]
+-        var order: [String] = []
+-        for name in names where MediaBox.isMigrationCandidateName(name) {
++        let readDirectoryEntry = environment.readDirectoryEntry
++        let fd = dirfd(dir)
++        let limit = max(batchSize, 1)
++        var batch: [MediaBoxEncryptionMigrationGroup] = []
++        batch.reserveCapacity(limit)
++        var linkedNames: [MediaBoxEncryptionMigrationInode: MediaBoxEncryptionMigrationLinkedNames] = [:]
++        var linkedOrder: [MediaBoxEncryptionMigrationInode] = []
++        var unchangedInodes = Set<MediaBoxEncryptionMigrationInode>()
++        var statFailed = false
++
++        func makeGroup(names: [String], info: stat) -> MediaBoxEncryptionMigrationGroup {
++            return MediaBoxEncryptionMigrationGroup(directory: directory, names: names.sorted(), device: info.st_dev, inode: info.st_ino, size: info.st_size, modified: info.st_mtimespec, changed: Int(info.st_ctimespec.tv_sec))
++        }
++
++        while true {
++            errno = 0
++            guard let entry = readDirectoryEntry(dir) else {
++                break
++            }
++            let name = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
++                return pointer.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
++            }
++            if name == "." || name == ".." || !MediaBox.isMigrationCandidateName(name) {
++                continue
++            }
+             var info = stat()
+-            if lstat(directory + "/" + name, &info) != 0 || (info.st_mode & S_IFMT) != S_IFREG {
++            if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
++                if errno != ENOENT {
++                    statFailed = true
++                }
++                continue
++            }
++            if (info.st_mode & S_IFMT) != S_IFREG {
+                 continue
+             }
+-            let key = "\(info.st_dev):\(info.st_ino)"
+-            if groups[key] == nil {
+-                groups[key] = ([name], info)
+-                order.append(key)
++            let changed = Int(info.st_ctimespec.tv_sec)
++            if let watermark, changed < watermark {
++                if info.st_nlink > 1 {
++                    if unchangedInodes.insert(MediaBoxEncryptionMigrationInode(device: info.st_dev, inode: info.st_ino)).inserted {
++                        unchanged += 1
++                    }
++                } else {
++                    unchanged += 1
++                }
++                continue
++            }
++            if info.st_nlink > 1 {
++                let key = MediaBoxEncryptionMigrationInode(device: info.st_dev, inode: info.st_ino)
++                guard let linked = linkedNames[key] else {
++                    linkedNames[key] = MediaBoxEncryptionMigrationLinkedNames(name: name, info: info)
++                    linkedOrder.append(key)
++                    continue
++                }
++                linked.names.append(name)
++                if linked.names.count < Int(linked.info.st_nlink) {
++                    continue
++                }
++                linkedNames.removeValue(forKey: key)
++                batch.append(makeGroup(names: linked.names, info: linked.info))
+             } else {
+-                groups[key]?.names.append(name)
++                batch.append(makeGroup(names: [name], info: info))
++            }
++            if batch.count >= limit {
++                if !migrate(batch) {
++                    return .stopped
++                }
++                batch.removeAll(keepingCapacity: true)
++            }
++        }
++        if errno != 0 {
++            statFailed = true
++        }
++        for key in linkedOrder {
++            guard let linked = linkedNames.removeValue(forKey: key) else {
++                continue
++            }
++            batch.append(makeGroup(names: linked.names, info: linked.info))
++            if batch.count >= limit {
++                if !migrate(batch) {
++                    return .stopped
++                }
++                batch.removeAll(keepingCapacity: true)
+             }
+         }
+-        return order.compactMap { key in
+-            guard let value = groups[key] else {
+-                return nil
++        if !batch.isEmpty && !migrate(batch) {
++            return .stopped
++        }
++        return statFailed ? .incomplete : .finished
++    }
++
++    static func isSingleDevice(paths: [String]) -> Bool {
++        var device: dev_t?
++        for path in paths {
++            var info = stat()
++            if stat(path, &info) != 0 {
++                if errno == ENOENT {
++                    continue
++                }
++                return false
++            }
++            if let device, device != info.st_dev {
++                return false
+             }
+-            return MediaBoxEncryptionMigrationGroup(directory: directory, names: value.names.sorted(), device: value.info.st_dev, inode: value.info.st_ino, size: value.info.st_size, modified: value.info.st_mtimespec)
++            device = info.st_dev
++        }
++        return true
++    }
++
++    static func migratedWatermark(basePath: String, cipher: MediaBoxFileCipher, now: Int) -> Int? {
++        guard let data = FileManager.default.contents(atPath: basePath + "/" + MediaBoxEncryption.migratedMarkerName), let value = cipher.migratedMarkerValue(data), value <= now else {
++            return nil
++        }
++        return value
++    }
++
++    static func writeMarker(_ data: Data, to path: String) -> Bool {
++        let temporaryPath = path + ".mbtmp"
++        unlink(temporaryPath)
++        let fd = open(temporaryPath, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
++        if fd < 0 {
++            return false
++        }
++        let written = data.withUnsafeBytes { bytes -> Bool in
++            return mediaBoxWriteFully(fd, bytes.baseAddress!, bytes.count)
++        }
++        close(fd)
++        if written && rename(temporaryPath, path) == 0 {
++            return true
+         }
++        unlink(temporaryPath)
++        return false
++    }
++
++    static func encryptPartialFile(from sourcePath: String, metaPath: String, to destinationPath: String, cipher: MediaBoxFileCipher) -> Bool {
++        // The file item the map is read through holds its manager weakly: keep the manager alive over the read (a
++        // temporary in the call is an error on older Swift, "weak reference will always be nil").
++        let manager = MediaBoxFileManager(queue: nil)
++        guard let map = withExtendedLifetime(manager, { try? MediaBoxFileMap.read(manager: manager, path: metaPath) }), let sourceSize = fileSize(sourcePath) else {
++            return false
++        }
++        let source = open(sourcePath, O_RDONLY)
++        if source < 0 {
++            return false
++        }
++        defer {
++            close(source)
++        }
++        unlink(destinationPath)
++        let destination = open(destinationPath, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
++        if destination < 0 {
++            return false
++        }
++        defer {
++            close(destination)
++        }
++        let (header, keystream) = cipher.makeHeader()
++        var success = header.withUnsafeBytes { bytes -> Bool in
++            return mediaBoxWriteFully(destination, bytes.baseAddress!, bytes.count)
++        }
++        let chunkSize = 1024 * 1024
++        let buffer = malloc(chunkSize)!
++        defer {
++            free(buffer)
++        }
++        outer: for range in map.ranges.ranges {
++            var offset = range.lowerBound
++            let upperBound = min(range.upperBound, sourceSize)
++            while success && offset < upperBound {
++                let count = Int(min(Int64(chunkSize), upperBound - offset))
++                if mediaBoxReadFully(source, buffer, count, offset) != count || !keystream.apply(buffer, count: count, at: offset) || !mediaBoxPWriteFully(destination, buffer, count, MediaBoxFileCipher.headerLength + offset) {
++                    success = false
++                    break outer
++                }
++                offset += Int64(count)
++            }
++        }
++        if success && ftruncate(destination, MediaBoxFileCipher.headerLength + sourceSize) != 0 {
++            success = false
++        }
++        if success && fsync(destination) != 0 {
++            success = false
++        }
++        return success
+     }
+ 
+     public func migrateExistingFilesToEncryption(now: Int = Int(Date().timeIntervalSince1970), willCommit: ((String) -> Void)? = nil, completion: @escaping (MediaBoxEncryptionMigrationResult) -> Void) {
+@@ -108,18 +382,58 @@ extension MediaBox {
+                 completion(result)
+                 return
+             }
+-            var unreadable: [MediaResourceId] = []
++            let environment = mediaBoxEncryptionMigrationEnvironment
++            let start = environment.clock()
++            let wallNow = Int(start.wall / 1_000_000_000)
++            let markerPath = basePath + "/" + MediaBoxEncryption.migratedMarkerName
+             let directories: [(String, Bool)] = [(basePath, false), (basePath + "/cache", true), (basePath + "/short-cache", true)]
++            let usesWatermark = environment.isLocalVolume(basePath) && MediaBox.isSingleDevice(paths: directories.map { $0.0 }) && environment.renameUpdatesChangeTime(basePath)
++            let watermark: Int?
++            if usesWatermark {
++                watermark = MediaBox.migratedWatermark(basePath: basePath, cipher: cipher, now: wallNow)
++            } else {
++                unlink(markerPath)
++                watermark = nil
++            }
++            var lowest = wallNow - environment.watermarkSlack
++            var unreadable: [MediaResourceId] = []
++            var finished = true
+             for (directory, isRepresentation) in directories {
+-                for group in MediaBox.migrationGroups(directory: directory) {
+-                    guard let self else {
+-                        completion(result)
+-                        return
++                var unchanged = 0
++                let scanResult = MediaBox.scan(directory, watermark: watermark, unchanged: &unchanged, environment: environment, batchSize: 256, migrate: { groups in
++                    return autoreleasepool {
++                        for group in groups {
++                            guard let self else {
++                                return false
++                            }
++                            if !self.migrate(group, isRepresentation: isRepresentation, cipher: cipher, now: now, willCommit: willCommit, unreadable: &unreadable, result: &result) {
++                                lowest = min(lowest, group.changed)
++                            }
++                        }
++                        return true
+                     }
+-                    self.migrate(group, isRepresentation: isRepresentation, cipher: cipher, now: now, willCommit: willCommit, unreadable: &unreadable, result: &result)
++                })
++                result.unchanged += unchanged
++                switch scanResult {
++                case .finished:
++                    break
++                case .incomplete:
++                    finished = false
++                case .stopped:
++                    completion(result)
++                    return
+                 }
+             }
+-            guard let self, !unreadable.isEmpty else {
++            guard let self else {
++                completion(result)
++                return
++            }
++            let end = environment.clock()
++            let drift = (end.wall - start.wall) - (end.monotonic - start.monotonic)
++            if usesWatermark && finished && abs(drift) <= environment.maxClockDrift && MediaBox.writeMarker(cipher.migratedMarker(value: lowest), to: basePath + "/" + MediaBoxEncryption.migratedMarkerName) {
++                result.watermarkLag = wallNow - lowest
++            }
++            guard !unreadable.isEmpty else {
+                 completion(result)
+                 return
+             }
+@@ -132,18 +446,18 @@ extension MediaBox {
+         }
+     }
+ 
+-    private func migrate(_ group: MediaBoxEncryptionMigrationGroup, isRepresentation: Bool, cipher: MediaBoxFileCipher, now: Int, willCommit: ((String) -> Void)?, unreadable: inout [MediaResourceId], result: inout MediaBoxEncryptionMigrationResult) {
++    private func migrate(_ group: MediaBoxEncryptionMigrationGroup, isRepresentation: Bool, cipher: MediaBoxFileCipher, now: Int, willCommit: ((String) -> Void)?, unreadable: inout [MediaResourceId], result: inout MediaBoxEncryptionMigrationResult) -> Bool {
+         let primaryPath = group.directory + "/" + group.primaryName
+         guard let format = self.encryption.format(path: primaryPath) else {
+-            return
++            return false
+         }
+         switch format {
+         case .encrypted:
+             result.alreadyEncrypted += 1
+-            return
++            return true
+         case .noKey:
+             result.failed += 1
+-            return
++            return false
+         case .unverifiable:
+             if isRepresentation {
+                 var removed = false
+@@ -161,11 +475,12 @@ extension MediaBox {
+                 } else {
+                     result.deferred += 1
+                 }
++                return removed
+             } else {
+                 unreadable.append(contentsOf: group.resourceIds(isRepresentation: false).sorted().map(MediaResourceId.init))
+                 result.removedUnreadable += 1
++                return false
+             }
+-            return
+         case .plain:
+             break
+         }
+@@ -186,7 +501,7 @@ extension MediaBox {
+             } else {
+                 result.deferred += 1
+             }
+-            return
++            return removed
+         }
+         let stagingPath = primaryPath + MediaBox.migrationStagingSuffix
+         unlink(stagingPath)
+@@ -194,17 +509,17 @@ extension MediaBox {
+             let metaPath = primaryPath + ".meta"
+             guard group.names.count == 1, Int(group.modified.tv_sec) < now - MediaBox.quietPlaintextPartialAge, FileManager.default.fileExists(atPath: metaPath) else {
+                 result.deferred += 1
+-                return
++                return false
+             }
+             guard MediaBox.encryptPartialFile(from: primaryPath, metaPath: metaPath, to: stagingPath, cipher: cipher) else {
+                 unlink(stagingPath)
+                 result.failed += 1
+-                return
++                return false
+             }
+         } else if !self.encryption.encryptFile(from: primaryPath, to: stagingPath, cipher: cipher) {
+             unlink(stagingPath)
+             result.failed += 1
+-            return
++            return false
+         }
+         willCommit?(primaryPath)
+         var committed = false
+@@ -251,58 +566,7 @@ extension MediaBox {
+         } else {
+             result.failed += 1
+         }
+-    }
+-
+-    static func encryptPartialFile(from sourcePath: String, metaPath: String, to destinationPath: String, cipher: MediaBoxFileCipher) -> Bool {
+-        // The file item the map is read through holds its manager weakly: keep the manager alive over the read (a
+-        // temporary in the call is an error on older Swift, "weak reference will always be nil").
+-        let manager = MediaBoxFileManager(queue: nil)
+-        guard let map = withExtendedLifetime(manager, { try? MediaBoxFileMap.read(manager: manager, path: metaPath) }), let sourceSize = fileSize(sourcePath) else {
+-            return false
+-        }
+-        let source = open(sourcePath, O_RDONLY)
+-        if source < 0 {
+-            return false
+-        }
+-        defer {
+-            close(source)
+-        }
+-        unlink(destinationPath)
+-        let destination = open(destinationPath, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
+-        if destination < 0 {
+-            return false
+-        }
+-        defer {
+-            close(destination)
+-        }
+-        let (header, keystream) = cipher.makeHeader()
+-        var success = header.withUnsafeBytes { bytes -> Bool in
+-            return mediaBoxWriteFully(destination, bytes.baseAddress!, bytes.count)
+-        }
+-        let chunkSize = 1024 * 1024
+-        let buffer = malloc(chunkSize)!
+-        defer {
+-            free(buffer)
+-        }
+-        outer: for range in map.ranges.ranges {
+-            var offset = range.lowerBound
+-            let upperBound = min(range.upperBound, sourceSize)
+-            while success && offset < upperBound {
+-                let count = Int(min(Int64(chunkSize), upperBound - offset))
+-                if mediaBoxReadFully(source, buffer, count, offset) != count || !keystream.apply(buffer, count: count, at: offset) || !mediaBoxPWriteFully(destination, buffer, count, MediaBoxFileCipher.headerLength + offset) {
+-                    success = false
+-                    break outer
+-                }
+-                offset += Int64(count)
+-            }
+-        }
+-        if success && ftruncate(destination, MediaBoxFileCipher.headerLength + sourceSize) != 0 {
+-            success = false
+-        }
+-        if success && fsync(destination) != 0 {
+-            success = false
+-        }
+-        return success
++        return committed
+     }
+ 
+     private func groupIsIdle(_ group: MediaBoxEncryptionMigrationGroup, isRepresentation: Bool) -> Bool {
+@@ -330,4 +594,5 @@ extension MediaBox {
+         }
+         return true
+     }
++
+ }
+diff --git a/submodules/Postbox/Sources/MediaBoxFileCipher.swift b/submodules/Postbox/Sources/MediaBoxFileCipher.swift
+index f9c335c442..b198a63185 100644
+--- a/submodules/Postbox/Sources/MediaBoxFileCipher.swift
++++ b/submodules/Postbox/Sources/MediaBoxFileCipher.swift
+@@ -143,17 +143,77 @@ public final class MediaBoxFileCipher {
+     public static let headerSize: Int = 64
+     static let headerLength: Int64 = 64
+     static let magic: [UInt8] = Array("TGMBENC1".utf8)
+-    static let formatVersion: UInt8 = 1
++    static let migratedMarkerMagic: [UInt8] = Array("TGMBMIG1".utf8)
++    static let unreadableMarkerMagic: [UInt8] = Array("TGMBUNR1".utf8)
++    private static let formatVersion: UInt8 = 1
+ 
+     public let keyId: UInt32
+     private let encryptionKey: [UInt8]
+     private let macKey: [UInt8]
++    private let migrationKey: [UInt8]
+ 
+     public init(key: MediaBoxEncryptionKey) {
+         self.keyId = key.id
+         let rawKey = [UInt8](key.key)
+         self.encryptionKey = mediaBoxHmacSha256(key: rawKey, data: Array("telegram.mediabox.v1.content".utf8))
+         self.macKey = mediaBoxHmacSha256(key: rawKey, data: Array("telegram.mediabox.v1.header".utf8))
++        self.migrationKey = mediaBoxHmacSha256(key: rawKey, data: Array("telegram.mediabox.v1.migration".utf8))
++    }
++
++    func migratedMarker(value: Int) -> Data {
++        return self.marker(magic: MediaBoxFileCipher.migratedMarkerMagic, value: value)
++    }
++
++    private func marker(magic: [UInt8], value: Int) -> Data {
++        var marker = [UInt8](repeating: 0, count: 24)
++        for i in 0 ..< magic.count {
++            marker[i] = magic[i]
++        }
++        marker[8] = MediaBoxFileCipher.formatVersion
++        marker[9] = 1
++        marker[12] = UInt8(self.keyId & 0xff)
++        marker[13] = UInt8((self.keyId >> 8) & 0xff)
++        marker[14] = UInt8((self.keyId >> 16) & 0xff)
++        marker[15] = UInt8((self.keyId >> 24) & 0xff)
++        for i in 0 ..< 8 {
++            marker[16 + i] = UInt8((value >> (i * 8)) & 0xff)
++        }
++        let mac = mediaBoxHmacSha256(key: self.migrationKey, data: marker)
++        return Data(marker + mac)
++    }
++
++    func migratedMarkerValue(_ data: Data) -> Int? {
++        return self.markerValue(data, magic: MediaBoxFileCipher.migratedMarkerMagic)
++    }
++
++    private func markerValue(_ data: Data, magic: [UInt8]) -> Int? {
++        let marker = [UInt8](data)
++        if marker.count != 56 || Array(marker[0 ..< 8]) != magic {
++            return nil
++        }
++        if marker[8] != MediaBoxFileCipher.formatVersion || marker[9] != 1 || marker[10] != 0 || marker[11] != 0 {
++            return nil
++        }
++        let keyId = UInt32(marker[12]) | (UInt32(marker[13]) << 8) | (UInt32(marker[14]) << 16) | (UInt32(marker[15]) << 24)
++        if keyId != self.keyId {
++            return nil
++        }
++        if !mediaBoxConstantTimeEquals(marker[24 ..< 56], mediaBoxHmacSha256(key: self.migrationKey, data: Array(marker[0 ..< 24]))) {
++            return nil
++        }
++        var value = 0
++        for i in 0 ..< 8 {
++            value |= Int(marker[16 + i]) << (i * 8)
++        }
++        return value
++    }
++
++    func unreadableMarker(value: Int) -> Data {
++        return self.marker(magic: MediaBoxFileCipher.unreadableMarkerMagic, value: value)
++    }
++
++    func unreadableMarkerValue(_ data: Data) -> Int? {
++        return self.markerValue(data, magic: MediaBoxFileCipher.unreadableMarkerMagic)
+     }
+ 
+     static func hasSignature(_ bytes: [UInt8]) -> Bool {
+@@ -330,11 +390,13 @@ public final class MediaBoxEncryption {
+     
+     static let scratchFileSuffixes: [String] = [".mbtmp", ".mbcopy", ".mbrotate"]
+     static let configuredMarkerName = ".encryption-configured"
++    static let migratedMarkerName = ".encryption-migrated"
++    static let unreadableScanMarkerName = ".unreadable-scanned"
+     
+     private let configuredMarkerPath: String?
+     
+     static func isInternalFileName(_ name: String) -> Bool {
+-        return name == MediaBoxEncryption.configuredMarkerName || MediaBoxEncryption.isScratchFileName(name)
++        return name == MediaBoxEncryption.configuredMarkerName || name == MediaBoxEncryption.migratedMarkerName || MediaBoxEncryption.isScratchFileName(name)
+     }
+     
+     static func isScratchFileName(_ name: String) -> Bool {
+diff --git a/submodules/Postbox/Sources/PreferencesTable.swift b/submodules/Postbox/Sources/PreferencesTable.swift
+index 68fb95543d..bc13342dbd 100644
+--- a/submodules/Postbox/Sources/PreferencesTable.swift
++++ b/submodules/Postbox/Sources/PreferencesTable.swift
+@@ -10,6 +10,7 @@ private struct CachedEntry {
+ 
+ final class PreferencesTable: Table {
+     private var cachedEntries: [ValueBoxKey: CachedEntry] = [:]
++    private var agedEntries: [ValueBoxKey: CachedEntry] = [:]
+     private var updatedEntryKeys = Set<ValueBoxKey>()
+     
+     static func tableSpec(_ id: Int32) -> ValueBoxTable {
+@@ -25,6 +26,9 @@ final class PreferencesTable: Table {
+     func get(key: ValueBoxKey) -> PreferencesEntry? {
+         if let cached = self.cachedEntries[key] {
+             return cached.entry
++        } else if !self.agedEntries.isEmpty, let cached = self.agedEntries.removeValue(forKey: key) {
++            self.cachedEntries[key] = cached
++            return cached.entry
+         } else {
+             if let value = self.valueBox.get(self.table, key: key) {
+                 let object = PreferencesEntry(data: value.makeData())
+@@ -50,18 +54,42 @@ final class PreferencesTable: Table {
+     
+     func set(key: ValueBoxKey, value: PreferencesEntry?, operations: inout [PreferencesOperation]) {
+         self.cachedEntries[key] = CachedEntry(entry: value)
++        if !self.agedEntries.isEmpty {
++            self.agedEntries.removeValue(forKey: key)
++        }
+         updatedEntryKeys.insert(key)
+         operations.append(.update(key, value))
+     }
+     
++    override var memoryCacheEntryCount: Int {
++        return self.cachedEntries.count + self.agedEntries.count
++    }
++
++    override func ageMemoryCache() {
++        if !self.updatedEntryKeys.isEmpty {
++            return
++        }
++        self.agedEntries = self.cachedEntries
++        self.cachedEntries = [:]
++    }
++
+     override func clearMemoryCache() {
+-        assert(self.updatedEntryKeys.isEmpty)
++        self.agedEntries.removeAll()
++        if self.updatedEntryKeys.isEmpty {
++            self.cachedEntries.removeAll()
++        } else {
++            let updatedEntryKeys = self.updatedEntryKeys
++            self.cachedEntries = self.cachedEntries.filter { updatedEntryKeys.contains($0.key) }
++        }
+     }
+     
+     override func beforeCommit() {
+         if !self.updatedEntryKeys.isEmpty {
+             for key in self.updatedEntryKeys {
+-                if let value = self.cachedEntries[key]?.entry {
++                guard let cached = self.cachedEntries[key] else {
++                    continue
++                }
++                if let value = cached.entry {
+                     self.valueBox.set(self.table, key: key, value: ReadBuffer(data: value.data))
+                 } else {
+                     self.valueBox.remove(self.table, key: key, secure: false)
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Peers/RecentPeers.swift b/submodules/TelegramCore/Sources/TelegramEngine/Peers/RecentPeers.swift
+index ea6ef6dc15..35aa735dfd 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Peers/RecentPeers.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Peers/RecentPeers.swift
+@@ -193,7 +193,8 @@ func _internal_managedRecentlyUsedInlineBots(postbox: Postbox, network: Network,
+             return postbox.transaction { transaction -> Void in
+                 updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: parsedPeers)
+                 
+-                let sortedPeersWithRating = peersWithRating.sorted(by: { $0.1 > $1.1 })
++                var seenPeerIds = Set<PeerId>()
++                let sortedPeersWithRating = peersWithRating.sorted(by: { $0.1 > $1.1 }).filter { seenPeerIds.insert($0.0).inserted }
+                 
+                 transaction.replaceOrderedItemListItems(collectionId: Namespaces.OrderedItemList.CloudRecentInlineBots, items: sortedPeersWithRating.compactMap { (peerId, rating) in
+                     if let entry = CodableEntry(RecentPeerItem(rating: rating)) {

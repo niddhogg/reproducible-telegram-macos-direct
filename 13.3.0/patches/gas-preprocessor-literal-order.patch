@@ -1,0 +1,17 @@
+--- a/submodules/telegram-ios/submodules/ffmpeg/Sources/FFMpeg/gas-preprocessor.pl
++++ b/submodules/telegram-ios/submodules/ffmpeg/Sources/FFMpeg/gas-preprocessor.pl
+@@ -1154,7 +1154,13 @@
+ if ($as_type ne "armasm") {
+     print ASMFILE ".text\n";
+     print ASMFILE ".align 2\n";
+-    foreach my $literal (keys %literal_labels) {
++    my @gaspp_literals = keys %literal_labels;
++    if ($ENV{GASPP_LITERAL_ORDER}) {   # fixed pool order (the original order is Perl hash order, random per run)
++        my %rank; my $i = 0; $rank{$_} = $i++ for split(/\|/, $ENV{GASPP_LITERAL_ORDER});
++        @gaspp_literals = sort { ($rank{$a} // 1e9) <=> ($rank{$b} // 1e9) } @gaspp_literals;
++    }
++    print STDERR "GASPP_LITERAL\t$_\n" for ($ENV{GASPP_DUMP_LITERALS} ? @gaspp_literals : ());
++    foreach my $literal (@gaspp_literals) {
+         print ASMFILE "$literal_labels{$literal}:\n $literal_expr $literal\n";
+     }
+ 

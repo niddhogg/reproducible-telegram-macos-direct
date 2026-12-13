@@ -1,0 +1,11 @@
+# work outputs when the scripts run from a copy inside this folder
+scripts/logs*/
+scripts/dec*/
+scripts/final*/
+scripts/cmp/
+scripts/tools/
+scripts/x/
+scripts/tmp/
+*.pkg
+*.app/
+__pycache__/

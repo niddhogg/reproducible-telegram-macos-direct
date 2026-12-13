@@ -1,0 +1,7 @@
+The MIT license (LICENSE) covers this repository's scripts and documents.
+Files that change or derive from Telegram's code are under Telegram's license, GPL-2.0 (LICENSES/GPL-2.0.txt):
+  13.3.0/patches/ (see its README), 13.3.0/step-ir/ (compiler output of Telegram's source).
+Telegram's source: https://github.com/TelegramMessenger/telegram-macos (GPL-2.0).
+The compiler output in 13.3.0/step-ir/ comes from NeuralActivityUI/ChatNeuralActivityView.swift of that repository at commit
+7dde3d61f186f17a62daf8cefd0a431f800992e8; how to make it again: 13.3.0/notes/step.md.
+Not affiliated with Telegram or Apple.
