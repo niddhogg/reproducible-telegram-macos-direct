@@ -8,6 +8,13 @@ SharedCore's LC_UUID. Two caveats follow below.
 
 Not affiliated with Telegram or Apple.
 
+| | Result |
+|---|---|
+| Whole app, 49 Mach-O files, 70 architecture slices (Telegram's 20 executables, Apple's 29 Swift libraries) | MATCH: [13.3.0/expected-output.txt](13.3.0/expected-output.txt) |
+| Every code page of every executable | identical, all 70 slices (headers differ only in the signature size fields, SharedCore also in LC_UUID) |
+| Files byte-identical | 297 of 357 (the rest differ only where the rules allow) |
+| Second opinion, Apple's tools only (`crosscheck.sh`) | agrees: [13.3.0/crosscheck-output.txt](13.3.0/crosscheck-output.txt) |
+
 The copy checked: `https://osx.telegram.org/updates/Telegram-13.3.0.283611.app.zip` (from Telegram's update feed
 `https://osx.telegram.org/updates/versions.xml`), 168,998,325 bytes, sha256
 `ff6e505ec131c14e95a1223efd4a0a630a861bd097f85a521b247b3d6e43c293`, unpacked with `ditto -x -k`.
