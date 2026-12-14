@@ -20,7 +20,7 @@ git clone https://github.com/niddhogg/reproducible-ipa ../reproducible-ipa
 ...
   Developer ID: every executable is signed by team 6N38VWS5BX (--team); outside the App Store the developer signs, not Apple
 
-MATCH: the downloaded copy (Developer ID) is the reference build 13.3.0 (283611) telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); site download (Stable); recipe: telegram-macos-direct-repro
+MATCH: the downloaded copy (Developer ID) is the reference build 13.3.0 (283611) telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); site download (Stable); recipe: reproducible-telegram-macos-direct
        except only the differences RULES allow.
 ```
 
@@ -68,7 +68,7 @@ carry Telegram's Developer ID (team 6N38VWS5BX).
 
 ## Shared with the App Store build
 
-Read [telegram-macos-appstore-repro](https://github.com/niddhogg/telegram-macos-appstore-repro) first: the same source and patches (copied here in
+Read [reproducible-telegram-macos-appstore](https://github.com/niddhogg/reproducible-telegram-macos-appstore) first: the same source and patches (copied here in
 `13.3.0/patches`), the same reconstructed core, the same tools, the same Xcode 26.2 and Xcode 15.2, the same CI user
 `mikerenoir`. The direct build is a second build of the same source with a different configuration; its build time
 compiled into SharedCore is about a day earlier than the App Store build's (both in the CI machine's local time).
@@ -118,7 +118,7 @@ shortcut, not a proof: a wrong entry would end in NO MATCH) and recompiled until
 and the one function that never came out of a single compile is built from the two published IR files.
 
 1. First do the App Store recipe's steps 0 to 6 on the same machine
-   ([telegram-macos-appstore-repro](https://github.com/niddhogg/telegram-macos-appstore-repro), its prerequisites included): they build the tools,
+   ([reproducible-telegram-macos-appstore](https://github.com/niddhogg/reproducible-telegram-macos-appstore), its prerequisites included): they build the tools,
    put the source with the reconstructed core into `/Users/mikerenoir/src/telegrammacos`, and build the App Store tree
    that steps 3 and 6 here take objects from. `tools.sh`, `prep-src.sh` and `renova2.sh` live in that repository's
    `scripts/`, not here. The scripts here expect `tools/local` and `tools/nasm-2.16.03` next to them: run that
@@ -199,6 +199,6 @@ the icons actool renders (rule 6).
 ## Related repositories
 
 - **[Reproducible IPA](https://github.com/niddhogg/reproducible-ipa)**: the tool and the overview: checks an App Store copy against a build from source, without decryption
-- **[telegram-ios-repro](https://github.com/niddhogg/telegram-ios-repro)**: Telegram for iPhone 13.5 with its Apple Watch app (and the Watch app's TDLib) rebuilt from source: MATCH
-- **[telegram-macos-appstore-repro](https://github.com/niddhogg/telegram-macos-appstore-repro)**: Telegram for Mac 13.3.0, Mac App Store build, rebuilt from source (six core files reconstructed): MATCH
-- **telegram-macos-direct-repro** (this one): Telegram for Mac 13.3.0, the build from osx.telegram.org, rebuilt from source (six core files reconstructed, one function from spliced IR): MATCH
+- **[reproducible-telegram-ios](https://github.com/niddhogg/reproducible-telegram-ios)**: Telegram for iPhone 13.5 with its Apple Watch app (and the Watch app's TDLib) rebuilt from source: MATCH
+- **[reproducible-telegram-macos-appstore](https://github.com/niddhogg/reproducible-telegram-macos-appstore)**: Telegram for Mac 13.3.0, Mac App Store build, rebuilt from source (six core files reconstructed): MATCH
+- **reproducible-telegram-macos-direct** (this one): Telegram for Mac 13.3.0, the build from osx.telegram.org, rebuilt from source (six core files reconstructed, one function from spliced IR): MATCH

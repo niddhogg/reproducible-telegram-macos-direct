@@ -1,7 +1,7 @@
 # Compiler variants in the direct build
 
 The same Swift 6.2.3 nondeterminism as in the App Store build (see
-[../../../telegram-macos-appstore-repro/13.3.0/notes/compiler-variants.md](https://github.com/niddhogg/telegram-macos-appstore-repro/blob/main/13.3.0/notes/compiler-variants.md)),
+[../../../reproducible-telegram-macos-appstore/13.3.0/notes/compiler-variants.md](https://github.com/niddhogg/reproducible-telegram-macos-appstore/blob/main/13.3.0/notes/compiler-variants.md)),
 but the direct build is a different build: Telegram's direct binary has different variants, and in some files other
 functions vary.
 

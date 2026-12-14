@@ -1,7 +1,7 @@
 # ffmpeg: the literal pool order in the direct build
 
 Same mechanism as in the App Store build (see
-[../../../telegram-macos-appstore-repro/13.3.0/notes/ffmpeg-literal-order.md](https://github.com/niddhogg/telegram-macos-appstore-repro/blob/main/13.3.0/notes/ffmpeg-literal-order.md)):
+[../../../reproducible-telegram-macos-appstore/13.3.0/notes/ffmpeg-literal-order.md](https://github.com/niddhogg/reproducible-telegram-macos-appstore/blob/main/13.3.0/notes/ffmpeg-literal-order.md)):
 `gas-preprocessor.pl` writes the 20 literals of `libavutil/aarch64/tx_float_neon.S` in Perl hash order, random per run;
 [../patches/gas-preprocessor-literal-order.patch](../patches/gas-preprocessor-literal-order.patch) pins it with
 `GASPP_LITERAL_ORDER`.
